@@ -119,7 +119,7 @@ foreach ($row in $mailboxList) {
         continue   # skip to next mailbox
     }
 
-    # Poll loop — BLOCKS here until job is done or timed out
+# ── 強化版 Poll loop ──
     $deadline = (Get-Date).AddMinutes($TimeoutMinutes)
     $lastPct  = -1
 
@@ -127,28 +127,40 @@ foreach ($row in $mailboxList) {
 
         Start-Sleep -Seconds $PollIntervalSeconds
 
+        $currentStatus = $null
+        $currentPct    = 0
+
         try {
+            # 嘗試抓取詳細統計
             $stats = Get-MailboxExportRequestStatistics -Identity "$alias\$jobName" -ErrorAction Stop
+            $currentStatus = $stats.Status
+            $currentPct    = $stats.PercentComplete
         }
         catch {
-            Write-Log "  Could not read stats for '$jobName': $($_.Exception.Message)" -Level WARNING
-            if ((Get-Date) -ge $deadline) {
-                Write-Log "  TIMEOUT while waiting for stats on '$alias'." -Level ERROR
-                $failCount++
-                $failedList.Add("[$index] $name ($alias) — Timed out (stats unavailable)")
-                $jobFinished = $true
+            # 如果抓不到詳細統計，嘗試抓取「基本要求狀態」作為備案
+            Write-Log "  無法取得詳細統計，嘗試抓取基本狀態..." -Level WARNING
+            $basicRequest = Get-MailboxExportRequest -Identity "$alias\$jobName" -ErrorAction SilentlyContinue
+            
+            if ($basicRequest) {
+                $currentStatus = $basicRequest.Status
+                # 基本狀態沒有 PercentComplete，我們假設如果已完成就是 100
+                if ($currentStatus -eq 'Completed') { $currentPct = 100 }
             }
-            continue
+            else {
+                # 連基本狀態都抓不到，可能是任務已被意外移除
+                Write-Log "  找不到匯出要求，可能已遺失。" -Level ERROR
+                $jobFinished = $true
+                continue
+            }
         }
 
-        $currentStatus = $stats.Status
-        $currentPct    = $stats.PercentComplete
-
+        # 顯示進度
         if ($currentPct -ne $lastPct) {
             Write-Log "  Status: $currentStatus  |  Progress: $currentPct%"
             $lastPct = $currentPct
         }
 
+        # 判斷是否結束
         switch ($currentStatus) {
             'Completed' {
                 Write-Log "  Export COMPLETED for '$alias'." -Level SUCCESS
@@ -156,28 +168,27 @@ foreach ($row in $mailboxList) {
                 $jobFinished = $true
             }
             'CompletedWithWarning' {
-                Write-Log "  Export completed WITH WARNINGS for '$alias'. Verify PST." -Level WARNING
+                Write-Log "  Export completed WITH WARNINGS for '$alias'." -Level WARNING
                 $successCount++
                 $jobFinished = $true
             }
             'Failed' {
-                $reason = $stats.Message
-                Write-Log "  Export FAILED for '$alias'. Reason: $reason" -Level ERROR
+                Write-Log "  Export FAILED for '$alias'." -Level ERROR
                 $failCount++
-                $failedList.Add("[$index] $name ($alias) — Job failed: $reason")
+                $failedList.Add("[$index] $name ($alias) — Job failed")
                 $jobFinished = $true
             }
             default {
                 if ((Get-Date) -ge $deadline) {
-                    Write-Log "  TIMEOUT: '$alias' did not finish within $TimeoutMinutes minutes." -Level ERROR
+                    Write-Log "  TIMEOUT: 任務超時。" -Level ERROR
                     $failCount++
-                    $failedList.Add("[$index] $name ($alias) — Timed out after $TimeoutMinutes min")
+                    $failedList.Add("[$index] $name ($alias) — Timed out")
                     $jobFinished = $true
                 }
             }
         }
 
-    }   # end while
+    }   # end while  # end while
 
     # Clean up request from queue
     Remove-MailboxExportRequest -Identity "$alias\$jobName" -Confirm:$false -ErrorAction SilentlyContinue
